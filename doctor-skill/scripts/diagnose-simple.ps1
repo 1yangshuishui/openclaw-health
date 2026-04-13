@@ -1,4 +1,4 @@
-#!/usr/bin/env pwsh
+﻿#!/usr/bin/env pwsh
 # OpenClaw Doctor - 简化诊断脚本
 
 param(

@@ -1,4 +1,4 @@
-#!/usr/bin/env pwsh
+﻿#!/usr/bin/env pwsh
 # OpenClaw Doctor - 主诊断脚本（简化版）
 
 # 这是简化版本，避免复杂的字符串插值问题

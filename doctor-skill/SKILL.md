@@ -1,4 +1,4 @@
----
+﻿---
 name: openclaw-doctor
 description: OpenClaw诊断与自愈工具。自动检测OpenClaw系统问题，尝试修复，并自我重启循环直到问题解决。当用户提到"治病"、"诊断"、"修复OpenClaw"、"检查状态"、"自愈"、"自动修复"或系统出现异常时使用此skill。
 ---

@@ -1,4 +1,4 @@
-#!/usr/bin/env pwsh
+﻿#!/usr/bin/env pwsh
 # OpenClaw Doctor - 修复脚本
 
 param(

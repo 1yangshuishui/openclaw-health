@@ -1,4 +1,4 @@
-# OpenClaw Health - 诊断与自愈工具套件
+﻿# OpenClaw Health - 诊断与自愈工具套件
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![OpenClaw Version](https://img.shields.io/badge/OpenClaw-2026.4.11-blue)](https://openclaw.ai)
