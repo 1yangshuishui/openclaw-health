@@ -1,0 +1,305 @@
+#!/usr/bin/env pwsh
+# OpenClaw Doctor - 主诊断脚本
+
+param(
+    [string]$Mode = "Full",  # Full, CheckOnly, Repair
+    [int]$MaxRetries = 3,
+    [switch]$Force,
+    [string]$LogFile = "$env:TEMP\openclaw-doctor-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+)
+
+# 颜色定义
+$Host.UI.RawUI.ForegroundColor = "White"
+$ErrorActionPreference = "Continue"
+$WarningPreference = "Continue"
+
+# 日志函数
+function Write-Log {
+    param([string]$Message, [string]$Level = "INFO")
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $logEntry = "$timestamp [$Level] $Message"
+    Add-Content -Path $LogFile -Value $logEntry
+    
+    switch ($Level) {
+        "ERROR" { Write-Host $logEntry -ForegroundColor Red }
+        "WARN"  { Write-Host $logEntry -ForegroundColor Yellow }
+        "INFO"  { Write-Host $logEntry -ForegroundColor Cyan }
+        "SUCCESS" { Write-Host $logEntry -ForegroundColor Green }
+        default { Write-Host $logEntry }
+    }
+}
+
+function Write-Section {
+    param([string]$Title)
+    Write-Host "`n" + ("=" * 80) -ForegroundColor Blue
+    Write-Host " $Title " -ForegroundColor White -BackgroundColor Blue
+    Write-Host ("=" * 80) -ForegroundColor Blue
+    Write-Log "开始检查: $Title"
+}
+
+function Write-Check {
+    param([string]$Name, [bool]$Passed, [string]$Message)
+    if ($Passed) {
+        Write-Host ("  ✓ {0}: {1}" -f $Name, $Message) -ForegroundColor Green
+        Write-Log "检查通过: $Name - $Message"
+    } else {
+        Write-Host ("  ✗ {0}: {1}" -f $Name, $Message) -ForegroundColor Red
+        Write-Log "检查失败: $Name - $Message" -Level "ERROR"
+    }
+    return $Passed
+}
+
+# 初始化
+Write-Section "OpenClaw Doctor 启动"
+Write-Log "模式: $Mode, 最大重试: $MaxRetries, 强制: $Force"
+Write-Log "日志文件: $LogFile"
+Write-Log "工作目录: $(Get-Location)"
+
+# 读取重试计数器
+$retryCount = 0
+$retryFile = "$env:TEMP\openclaw-doctor-retry.count"
+if (Test-Path $retryFile) {
+    $retryCount = [int](Get-Content $retryFile -TotalCount 1)
+    Write-Log "当前重试次数: $retryCount"
+}
+
+if ($retryCount -ge $MaxRetries) {
+    Write-Log "达到最大重试次数 ($MaxRetries)，停止诊断" -Level "ERROR"
+    Write-Host "已达到最大重试次数，请手动检查问题。" -ForegroundColor Red
+    Remove-Item $retryFile -ErrorAction SilentlyContinue
+    exit 1
+}
+
+# 检查1: 网关服务状态
+Write-Section "1. 网关服务状态检查"
+$gatewayStatus = $null
+try {
+    $gatewayStatus = openclaw gateway status 2>&1
+    $gatewayCheck = $LASTEXITCODE -eq 0 -and $gatewayStatus -match "Listening"
+    Write-Check "网关服务" $gatewayCheck "服务状态: $(if($gatewayCheck){"运行中"}else{"未运行或异常"})"
+    if (-not $gatewayCheck) {
+        Write-Log "网关状态输出: $gatewayStatus"
+    }
+} catch {
+    Write-Check "网关服务" $false "检查失败: $_"
+}
+
+# 检查2: 网络端口
+Write-Section "2. 网络端口检查"
+$portCheck = $false
+try {
+    $portTest = Test-NetConnection -ComputerName 127.0.0.1 -Port 18789 -WarningAction SilentlyContinue -ErrorAction SilentlyContinue
+    $portCheck = $portTest.TcpTestSucceeded
+    Write-Check "端口18789" $portCheck "本地连接: $(if($portCheck){"正常"}else{"失败"})"
+} catch {
+    Write-Check "端口18789" $false "测试失败: $_"
+}
+
+# 检查3: 配置文件
+Write-Section "3. 配置文件检查"
+$configCheck = $false
+$configPath = "$env:USERPROFILE\.openclaw\openclaw.json"
+try {
+    if (Test-Path $configPath) {
+        $configContent = Get-Content $configPath -Raw | ConvertFrom-Json -ErrorAction Stop
+        $configCheck = $true
+        $configIssues = @()
+        
+        # 检查必要配置
+        if (-not $configContent.gateway) {
+            $configIssues += "缺少gateway配置"
+        } elseif ($configContent.gateway.mode -eq $null) {
+            $configIssues += "gateway.mode未设置"
+        }
+        
+        if ($configIssues.Count -eq 0) {
+            Write-Check "配置文件" $true "配置文件有效"
+        } else {
+            Write-Check "配置文件" $false "问题: $($configIssues -join ', ')"
+        }
+    } else {
+        Write-Check "配置文件" $false "配置文件不存在: $configPath"
+    }
+} catch {
+    Write-Check "配置文件" $false "配置文件解析失败: $_"
+}
+
+# 检查4: 日志错误
+Write-Section "4. 日志文件检查"
+$logCheck = $true
+$logIssues = @()
+try {
+    $logFiles = @(
+        "$env:TEMP\openclaw\openclaw-$(Get-Date -Format 'yyyy-MM-dd').log",
+        "$env:TEMP\openclaw\openclaw-$(Get-Date (Get-Date).AddDays(-1) -Format 'yyyy-MM-dd').log"
+    )
+    
+    foreach ($logFile in $logFiles) {
+        if (Test-Path $logFile) {
+            # 检查最近错误
+            $errors = Select-String -Path $logFile -Pattern "ERROR|FATAL|failed|Missing config" -Last 5
+            if ($errors) {
+                $logIssues += "$($errors.Count)个错误在$(Split-Path $logFile -Leaf)"
+                $logCheck = $false
+            }
+        }
+    }
+    
+    if ($logIssues.Count -eq 0) {
+        Write-Check "日志文件" $true "无严重错误"
+    } else {
+        Write-Check "日志文件" $false "发现错误: $($logIssues -join '; ')"
+    }
+} catch {
+    Write-Check "日志文件" $false "日志检查失败: $_"
+}
+
+# 检查5: 插件状态
+Write-Section "5. 插件状态检查"
+$pluginCheck = $true
+try {
+    $config = Get-Content $configPath -Raw | ConvertFrom-Json -ErrorAction SilentlyContinue
+    if ($config.plugins -and $config.plugins.entries) {
+        foreach ($plugin in $config.plugins.entries.PSObject.Properties) {
+            if ($plugin.Value.enabled -eq $false) {
+                Write-Host "  ! $($plugin.Name): 已禁用" -ForegroundColor Yellow
+                $pluginCheck = $false
+            }
+        }
+    }
+    Write-Check "插件状态" $pluginCheck "插件检查完成"
+} catch {
+    Write-Check "插件状态" $false "插件检查失败: $_"
+}
+
+# 汇总结果
+Write-Section "诊断结果汇总"
+$allChecks = @($gatewayCheck, $portCheck, $configCheck, $logCheck, $pluginCheck)
+$passedChecks = ($allChecks | Where-Object { $_ -eq $true }).Count
+$totalChecks = $allChecks.Count
+
+Write-Host "  检查项目: $totalChecks" -ForegroundColor White
+Write-Host "  通过项目: $passedChecks" -ForegroundColor Green
+Write-Host "  失败项目: $($totalChecks - $passedChecks)" -ForegroundColor $(if(($totalChecks - $passedChecks) -gt 0){"Red"}else{"White"})
+
+# 决定是否修复
+$needsRepair = ($totalChecks - $passedChecks) -gt 0 -or $Force
+$exitCode = 0
+
+if ($needsRepair -and $Mode -ne "CheckOnly") {
+    Write-Section "开始修复"
+    
+    # 修复1: 重启网关服务
+    if (-not $gatewayCheck) {
+        Write-Host "  ↻ 重启网关服务..." -ForegroundColor Yellow
+        try {
+            openclaw gateway stop 2>&1 | Out-Null
+            Start-Sleep -Seconds 2
+            openclaw gateway start 2>&1 | Out-Null
+            Start-Sleep -Seconds 3
+            Write-Host "  ✓ 网关服务已重启" -ForegroundColor Green
+            Write-Log "网关服务重启完成"
+        } catch {
+            Write-Host "  ✗ 网关重启失败: $_" -ForegroundColor Red
+            Write-Log "网关重启失败: $_" -Level "ERROR"
+        }
+    }
+    
+    # 修复2: 检查配置文件
+    if (-not $configCheck) {
+        Write-Host "  ↻ 检查配置文件..." -ForegroundColor Yellow
+        try {
+            # 确保基本配置存在
+            if (-not (Test-Path $configPath)) {
+                $basicConfig = @{
+                    gateway = @{
+                        mode = "local"
+                        port = 18789
+                        bind = "loopback"
+                    }
+                    agents = @{
+                        defaults = @{
+                            workspace = "$env:USERPROFILE\.openclaw\workspace"
+                        }
+                    }
+                }
+                $basicConfig | ConvertTo-Json -Depth 10 | Set-Content $configPath
+                Write-Host "  ✓ 已创建基础配置文件" -ForegroundColor Green
+                Write-Log "创建基础配置文件"
+            }
+        } catch {
+            Write-Host "  ✗ 配置文件修复失败: $_" -ForegroundColor Red
+            Write-Log "配置文件修复失败: $_" -Level "ERROR"
+        }
+    }
+    
+    # 修复后等待
+    Write-Host "  ⏳ 修复完成，等待系统稳定..." -ForegroundColor Cyan
+    Start-Sleep -Seconds 5
+    
+    # 增加重试计数器
+    $retryCount++
+    Set-Content -Path $retryFile -Value $retryCount
+    Write-Log "更新重试计数器: $retryCount"
+    
+    # 创建重启脚本
+    Write-Section "准备重启诊断"
+    $restartScript = "$env:TEMP\openclaw-doctor-restart.ps1"
+    
+    $restartContent = @"
+#!/usr/bin/env pwsh
+# 自动生成的重启脚本
+Write-Host "OpenClaw Doctor 重启中..." -ForegroundColor Cyan
+Start-Sleep -Seconds 2
+
+# 删除重启脚本自身
+`$scriptPath = `"`$PSScriptRoot\openclaw-doctor-restart.ps1`"
+Start-Sleep -Seconds 1
+if (Test-Path `$scriptPath) {
+    Remove-Item `$scriptPath -Force -ErrorAction SilentlyContinue
+}
+
+# 运行诊断
+`$diagnosePath = "`$PSScriptRoot\..\..\openclaw-doctor\scripts\diagnose.ps1"
+if (Test-Path `$diagnosePath) {
+    & `$diagnosePath -Mode Full -MaxRetries $MaxRetries $(if($Force){'-Force'})
+} else {
+    Write-Host "错误: 找不到诊断脚本" -ForegroundColor Red
+    exit 1
+}
+"@
+    
+    Set-Content -Path $restartScript -Value $restartContent
+    Write-Host "  ✓ 重启脚本已创建: $restartScript" -ForegroundColor Green
+    
+    # 安排重启
+    Write-Host "  ↻ 准备重启诊断工具..." -ForegroundColor Yellow
+    Write-Log "创建重启脚本，准备重启"
+    
+    # 启动新进程然后退出
+    Start-Process powershell -ArgumentList "-ExecutionPolicy Bypass -File `"$restartScript`"" -WindowStyle Hidden
+    
+    $exitCode = 100  # 特殊退出码表示需要重启
+    
+} elseif ($needsRepair) {
+    Write-Host "  ⚠  发现问题但未修复（CheckOnly模式）" -ForegroundColor Yellow
+    $exitCode = 1
+} else {
+    Write-Section "🎉 诊断完成"
+    Write-Host "  所有检查通过！OpenClaw 状态正常。" -ForegroundColor Green
+    
+    # 清理重试计数器
+    if (Test-Path $retryFile) {
+        Remove-Item $retryFile -ErrorAction SilentlyContinue
+        Write-Log "清理重试计数器"
+    }
+    
+    $exitCode = 0
+}
+
+# 最终日志
+Write-Log "诊断完成，退出码: $exitCode"
+Write-Host "`n详细日志: $LogFile" -ForegroundColor Gray
+Write-Host "完成时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -ForegroundColor Gray
+
+exit $exitCode
